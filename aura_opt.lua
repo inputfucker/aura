@@ -340,6 +340,36 @@ do
     end
 end
 
+-- Thompson-sampling helpers, shared by the AI resolver and AI anti-aim.
+local function randNormal()
+    local u = math.max(math.random(), 1e-9)
+    return math.sqrt(-2 * math.log(u)) * math.cos(2 * math.pi * math.random())
+end
+
+-- Marsaglia-Tsang gamma sampler.
+local function randGamma(k)
+    if k < 1 then return randGamma(k + 1) * math.random() ^ (1 / k) end
+    local d = k - 1 / 3
+    local c = 1 / math.sqrt(9 * d)
+    while true do
+        local x, v
+        repeat
+            x = randNormal()
+            v = 1 + c * x
+        until v > 0
+        v = v * v * v
+        local u = math.max(math.random(), 1e-12)
+        if u < 1 - 0.0331 * x ^ 4 or math.log(u) < 0.5 * x * x + d * (1 - v + math.log(v)) then
+            return d * v
+        end
+    end
+end
+
+local function randBeta(a, b)
+    local x = randGamma(a)
+    return x / (x + randGamma(b))
+end
+
 local Perf = {
     tick = 0, paint = 0, res = 0, rage = 0, aa = 0, peek = 0,
     clear = 0, r3d = 0, fx = 0, chams = 0, hud = 0, draws3d = 0, budget3d = 220,
@@ -503,6 +533,7 @@ local function defaultSettings()
             airFreeze = false, airFreezeKey = "F", airFreezeChoke = 14,
             airFreezeShift = true, airFreezeTeleport = true,
             antiBrute = true, abMode = "Flip + vary", abReset = 8,
+            aiAA = false, aiHold = 6,
             profiles = profiles,
         },
         visuals = {
@@ -609,7 +640,7 @@ do
         },
         aa = {
             enums = { abMode = AB_MODES },
-            ranges = { slowSpeed = {0, 30}, hysteresis = {1, 12}, airFreezeChoke = {1, 14}, abReset = {0, 30} },
+            ranges = { slowSpeed = {0, 30}, hysteresis = {1, 12}, airFreezeChoke = {1, 14}, abReset = {0, 30}, aiHold = {2, 20} },
         },
         visuals = {
             enums = {
@@ -1533,35 +1564,6 @@ do
     local AiRes = { global = {}, dirty = false, nextSave = 0 }
     Resolver.ai = AiRes
 
-    local function randNormal()
-        local u = math.max(math.random(), 1e-9)
-        return math.sqrt(-2 * math.log(u)) * math.cos(2 * math.pi * math.random())
-    end
-
-    -- Marsaglia-Tsang gamma sampler.
-    local function randGamma(k)
-        if k < 1 then return randGamma(k + 1) * math.random() ^ (1 / k) end
-        local d = k - 1 / 3
-        local c = 1 / math.sqrt(9 * d)
-        while true do
-            local x, v
-            repeat
-                x = randNormal()
-                v = 1 + c * x
-            until v > 0
-            v = v * v * v
-            local u = math.max(math.random(), 1e-12)
-            if u < 1 - 0.0331 * x ^ 4 or math.log(u) < 0.5 * x * x + d * (1 - v + math.log(v)) then
-                return d * v
-            end
-        end
-    end
-
-    local function randBeta(a, b)
-        local x = randGamma(a)
-        return x / (x + randGamma(b))
-    end
-
     local function aiRecord(tbl, ctx, arm)
         local byCtx = tbl[ctx]
         if not byCtx then byCtx = {}; tbl[ctx] = byCtx end
@@ -2441,6 +2443,7 @@ do
         local v = Settings.visuals
         if v.peekBanner or v.r3dServerHead then return true end
         if not cfg.enabled then return false end
+        if cfg.aiAA then return true end
         for _, name in ipairs(AA_STATES) do
             local p = cfg.profiles[name]
             if p and (name == "Global" or p.enabled)
@@ -2557,6 +2560,164 @@ do
         return 0
     end
 
+    -- AI anti-aim: Thompson sampling over AA styles ("arms"), learned per movement context.
+    -- Success: the server head stayed exposed to an enemy for AIAA_SAFE_SEC and we took no damage.
+    -- Failure: damage or death while the style was active (big hits and deaths weigh more), and the
+    -- style is switched at once. Stats persist in database; each update fades the context's older
+    -- results a little, so the choice follows the resolvers of the current lobby.
+    local AIAA_ARMS = {
+        static_l = { yawMode = "Off", amp = 0, step = 1, inverter = "Left", desync = 58 },
+        static_r = { yawMode = "Off", amp = 0, step = 1, inverter = "Right", desync = 58 },
+        center = { yawMode = "Center", amp = 28, step = 2, inverter = "Alternate", desync = 58 },
+        wide = { yawMode = "Center", amp = 55, step = 3, inverter = "Alternate", desync = 86 },
+        ["3way"] = { yawMode = "3-Way", amp = 35, step = 2, inverter = "Timed", desync = 70 },
+        ["5way"] = { yawMode = "5-Way", amp = 42, step = 2, inverter = "Alternate", desync = 64 },
+        random = { yawMode = "Random", amp = 45, step = 3, inverter = "Timed", desync = 72 },
+        sway = { yawMode = "Sway", amp = 40, step = 4, inverter = "Left", desync = 86 },
+    }
+    local AIAA_ORDER = { "static_l", "static_r", "center", "wide", "3way", "5way", "random", "sway" }
+    local AIAA_CTX = {
+        Global = "Stand", Standing = "Stand", Slow = "Stand", Moving = "Move",
+        Crouching = "Crouch", ["Crouch moving"] = "Crouch", Air = "Air", ["Air crouch"] = "Air",
+    }
+    local AIAA_CTX_ORDER = { "Stand", "Move", "Crouch", "Air" }
+    local AIAA_DB_KEY = "aura.v1.aiaa." .. tostring(USER_ID)
+    local AIAA_SAFE_SEC = 1.5
+    local AIAA_DECAY = 0.97
+    local AIAA_CAP = 200
+
+    local aiAA = { stats = {}, cur = {}, dirty = false, nextSave = 0, exposedFor = 0, holdLeft = 0, lastT = nil, activeAt = -10 }
+    AntiAim.aiArm, AntiAim.aiCtx = nil, nil
+
+    local function aiAARec(ctx, arm)
+        local byCtx = aiAA.stats[ctx]
+        if not byCtx then byCtx = {}; aiAA.stats[ctx] = byCtx end
+        local rec = byCtx[arm]
+        if not rec then rec = { 0, 0 }; byCtx[arm] = rec end
+        return rec, byCtx
+    end
+
+    local function aiAAPick(ctx, exclude)
+        local byCtx = aiAA.stats[ctx]
+        local best, bestV
+        for _, arm in ipairs(AIAA_ORDER) do
+            if arm ~= exclude then
+                local rec = byCtx and byCtx[arm]
+                local v = randBeta(1 + (rec and rec[1] or 0), 1 + (rec and rec[2] or 0))
+                if not bestV or v > bestV then best, bestV = arm, v end
+            end
+        end
+        return best
+    end
+
+    local function aiAALearn(ctx, arm, success, weight)
+        local rec, byCtx = aiAARec(ctx, arm)
+        for _, r in pairs(byCtx) do r[1], r[2] = r[1] * AIAA_DECAY, r[2] * AIAA_DECAY end
+        if success then rec[1] = rec[1] + weight else rec[2] = rec[2] + weight end
+        if rec[1] + rec[2] > AIAA_CAP then rec[1], rec[2] = rec[1] * 0.5, rec[2] * 0.5 end
+        aiAA.dirty = true
+    end
+
+    -- Damage or death shortly after AI AA was driving the angles counts against the active style.
+    local function aiAAFail(weight)
+        local ctx = AntiAim.aiCtx
+        local arm = ctx and aiAA.cur[ctx]
+        if not arm or nowTime() - aiAA.activeAt > 0.5 then return end
+        aiAALearn(ctx, arm, false, weight)
+        aiAA.cur[ctx] = aiAAPick(ctx, arm)
+        aiAA.exposedFor, aiAA.holdLeft = 0, Settings.aa.aiHold
+    end
+
+    function AntiAim.aiSave()
+        if not aiAA.dirty or type(database) ~= "table" or type(database.write) ~= "function" then return end
+        aiAA.dirty = false
+        pcall(database.write, AIAA_DB_KEY, aiAA.stats)
+        if type(database.flush) == "function" then pcall(database.flush) end
+    end
+
+    function AntiAim.aiReset()
+        aiAA.stats, aiAA.cur, aiAA.dirty = {}, {}, true
+        aiAA.exposedFor, aiAA.holdLeft = 0, 0
+        AntiAim.aiSave()
+    end
+
+    -- "Now" line plus the best style per context, split in two lines for the menu.
+    function AntiAim.aiSummary()
+        local parts = {}
+        for _, ctx in ipairs(AIAA_CTX_ORDER) do
+            local byCtx = aiAA.stats[ctx]
+            local bestArm, bestMean = nil, -1
+            if byCtx then
+                for _, arm in ipairs(AIAA_ORDER) do
+                    local rec = byCtx[arm]
+                    if rec and rec[1] + rec[2] >= 1 then
+                        local mean = (1 + rec[1]) / (2 + rec[1] + rec[2])
+                        if mean > bestMean then bestArm, bestMean = arm, mean end
+                    end
+                end
+            end
+            parts[#parts + 1] = bestArm and string.format("%s → %s %.0f%%", ctx, bestArm, bestMean * 100) or (ctx .. " → —")
+        end
+        local now = AntiAim.aiArm and string.format("AI AA: %s [%s]", AntiAim.aiArm, AntiAim.aiCtx or "?") or "AI AA: idle"
+        return now, parts[1] .. " · " .. parts[2], parts[3] .. " · " .. parts[4]
+    end
+
+    do
+        local ok, raw = false, nil
+        if type(database) == "table" and type(database.read) == "function" then ok, raw = pcall(database.read, AIAA_DB_KEY) end
+        if ok and type(raw) == "table" then
+            for _, ctx in ipairs(AIAA_CTX_ORDER) do
+                local src = raw[ctx]
+                if type(src) == "table" then
+                    for _, arm in ipairs(AIAA_ORDER) do
+                        local rec = src[arm]
+                        if type(rec) == "table" and finite(rec[1]) and finite(rec[2]) and rec[1] >= 0 and rec[2] >= 0 then
+                            local dst = aiAARec(ctx, arm)
+                            dst[1], dst[2] = math.min(rec[1], AIAA_CAP), math.min(rec[2], AIAA_CAP)
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- Picks this tick's AI style (or nil when AI AA is off) and scores exposure windows.
+    local function aiAAStep(cfg, exposed)
+        if not cfg.aiAA then
+            AntiAim.aiArm, AntiAim.aiCtx, aiAA.lastT = nil, nil, nil
+            return nil
+        end
+        local now = nowTime()
+        local dt = aiAA.lastT and math.clamp(now - aiAA.lastT, 0, 0.25) or 0
+        aiAA.lastT, aiAA.activeAt = now, now
+        local ctx = AIAA_CTX[AntiAim.stateName] or "Stand"
+        if ctx ~= AntiAim.aiCtx then aiAA.exposedFor = 0 end
+        AntiAim.aiCtx = ctx
+        if not aiAA.cur[ctx] then
+            aiAA.cur[ctx] = aiAAPick(ctx)
+            aiAA.holdLeft = cfg.aiHold
+        end
+        if exposed then
+            aiAA.exposedFor = aiAA.exposedFor + dt
+            if aiAA.exposedFor >= AIAA_SAFE_SEC then
+                aiAA.exposedFor = 0
+                aiAALearn(ctx, aiAA.cur[ctx], true, 1)
+                aiAA.holdLeft = aiAA.holdLeft - AIAA_SAFE_SEC
+                if aiAA.holdLeft <= 0 then
+                    -- Held long enough without a hit: sample again (the same style may win).
+                    aiAA.cur[ctx] = aiAAPick(ctx)
+                    aiAA.holdLeft = cfg.aiHold
+                end
+            end
+        end
+        if now >= aiAA.nextSave then
+            aiAA.nextSave = now + 20
+            AntiAim.aiSave()
+        end
+        AntiAim.aiArm = aiAA.cur[ctx]
+        return AIAA_ARMS[aiAA.cur[ctx]]
+    end
+
     local ab = { stage = 0, flip = false, lastTrigger = 0, lastTriggerTick = -100, lastHp = nil, carry = false, keepUntil = -10 }
     local AB_MAGS = { 86, 44, 72, 60 }
     local AB_DEBOUNCE_TICKS = 6
@@ -2587,6 +2748,7 @@ do
     end
 
     function AntiAim.onLocalDeath()
+        aiAAFail(2)
         triggerAntiBrute("killed", curTick())
         ab.carry = ab.stage > 0
     end
@@ -2609,6 +2771,7 @@ do
     local function trackDamage(tc)
         local hp = localHealth()
         if hp and ab.lastHp and hp < ab.lastHp and hp > 0 then
+            aiAAFail((ab.lastHp - hp) >= 60 and 1.5 or 1)
             triggerAntiBrute(string.format("took %d dmg", roundInt(ab.lastHp - hp)), tc)
         end
         ab.lastHp = hp
@@ -2745,8 +2908,12 @@ do
         end
 
         local pitch = (prof.pitchMode == "Off") and nil or clampPitch(waveVal(prof.pitchMode, prof.pitchA, prof.pitchB, math.abs(prof.pitchA - prof.pitchB) * 0.5, prof.pitchStep, elapsed, nil, "pitch"))
+        -- AI anti-aim replaces the profile's yaw modifier, inverter and desync with its current style.
+        local aiArm = aiAAStep(cfg, exposed)
         local yawMod
-        if prof.yawMode == "Sine" then
+        if aiArm then
+            yawMod = waveVal(aiArm.yawMode, -aiArm.amp, aiArm.amp, aiArm.amp, aiArm.step, elapsed, nil, "aiyaw")
+        elseif prof.yawMode == "Sine" then
             -- Time-based sway inspired by iq.lua.
             yawMod = math.sin(nowTime() * math.pi * 2 * math.clamp(prof.sineHz or 3, 0.2, 20)) * prof.yawAmp
         else
@@ -2777,9 +2944,11 @@ do
             baseYaw = wrapDeg(manualYaw - 180)
         end
 
-        local inverted = prof.inverter == "Right"
-            or (prof.inverter == "Alternate" and (math.floor(elapsed / math.max(1, prof.desyncStep)) % 2 == 1))
-        if prof.inverter == "Timed" then
+        local invMode = aiArm and aiArm.inverter or prof.inverter
+        local invStep = aiArm and aiArm.step or prof.desyncStep
+        local inverted = invMode == "Right"
+            or (invMode == "Alternate" and (math.floor(elapsed / math.max(1, invStep)) % 2 == 1))
+        if invMode == "Timed" then
             -- Timed inverter inspired by iq.lua.
             local nowT = nowTime()
             if nowT >= timedInv.nextAt or nowT < timedInv.nextAt - 5 then
@@ -2801,7 +2970,8 @@ do
             AntiAim.abStage = 0
         end
         local abMag = nil
-        if cfg.antiBrute and ab.stage > 0 then
+        -- With AI AA on, the AI does the switching after hits, so anti-brute is not applied on top.
+        if cfg.antiBrute and ab.stage > 0 and not aiArm then
             if ab.flip and not usedFree then inverted = not inverted end
             if cfg.abMode == "Flip + vary" then abMag = AB_MAGS[(ab.stage - 1) % #AB_MAGS + 1] end
         end
@@ -2865,7 +3035,7 @@ do
         aaSet("override_body_yaw", true)
         aaSet("override_inverter", inverted)
 
-        if prof.desyncMode == "Explicit" and type(aa.override_desync) == "function" then
+        if not aiArm and prof.desyncMode == "Explicit" and type(aa.override_desync) == "function" then
             local sign = inverted and -1 or 1
             local real, fake = prof.real, prof.fake
             if abMag then
@@ -2876,7 +3046,11 @@ do
             aaSet("override_desync", real * sign, fake * sign)
         else
             local left, right = prof.left, prof.right
-            if abMag then left, right = abMag, abMag end
+            if aiArm then
+                left, right = aiArm.desync, aiArm.desync
+            elseif abMag then
+                left, right = abMag, abMag
+            end
             aaSet("override_desync_limits", left, right)
         end
 
@@ -3177,7 +3351,7 @@ do
         indAlpha = 0, stateCur = nil, statePrev = nil, stateT = 1, stateLine = 0,
         tags = {}, metaCol = nil, activeTags = {}, items = {},
     }
-    local TAG_ORDER = { "AF", "DEF", "PEEK", "DMG", "BAIM", "SAFE", "HC", "DT", "CHK", "AB", "FS" }
+    local TAG_ORDER = { "AF", "DEF", "PEEK", "DMG", "BAIM", "SAFE", "HC", "DT", "CHK", "AB", "AI", "FS" }
     local widthCache, widthCacheSize = {}, 0
     local WHITE = Color3.new(1, 1, 1)
 
@@ -4567,7 +4741,8 @@ do
                 active.DT = RageCtrl.state.dtPct >= 99 and "DT" or ("DT:" .. tostring(RageCtrl.state.dtPct) .. "%")
             end
             if RageCtrl.state.choke > 0 then active.CHK = "CHK:" .. tostring(RageCtrl.state.choke) end
-            if Settings.aa.antiBrute and AntiAim.abStage > 0 then active.AB = "AB:" .. tostring(AntiAim.abStage) end
+            if Settings.aa.antiBrute and AntiAim.abStage > 0 and not AntiAim.aiArm then active.AB = "AB:" .. tostring(AntiAim.abStage) end
+            if Settings.aa.enabled and AntiAim.aiArm then active.AI = "AI:" .. AntiAim.aiArm end
             if AntiAim.lastFreeSide then active.FS = "FS:" .. (AntiAim.lastFreeSide == "Left" and "L" or "R") end
 
             local targetMeta = AntiAim.lastAirFreeze and Color3.fromRGB(85, 225, 255)
@@ -5795,6 +5970,7 @@ do
         ["Reset player"] = "Сбросить игрока", ["AA pitch mode"] = "Режим pitch",
         ["Config code"] = "Код конфига", ["Export code"] = "Экспорт в код", ["Import code"] = "Импорт из кода",
         ["Reset AI memory"] = "Сбросить память AI",
+        ["AI Anti-Aim"] = "AI антиаим", ["AI style hold"] = "AI: держать стиль", ["Reset AI AA"] = "Сбросить AI антиаим",
         ["Enable AI Peek"] = "Включить AI Peek", ["AI Peek key"] = "Клавиша AI Peek",
         ["Peek distance"] = "Дальность пика", ["Scan points"] = "Точек на сторону",
         ["Peek min damage"] = "Мин. урон для пика", ["Scan body"] = "Учитывать тело",
@@ -5824,6 +6000,8 @@ do
         ["Air-Freeze Teleport"] = "Teleport on Air Freeze release",
         ["Anti-bruteforce"] = "Anti-brute-force", ["Anti-brute mode"] = "Anti-brute-force mode",
         ["Anti-brute reset"] = "Anti-brute-force reset delay",
+        ["AI Anti-Aim"] = "AI anti-aim (learning)", ["AI style hold"] = "AI style hold time",
+        ["Reset AI AA"] = "Reset AI anti-aim memory",
         ["Fake Pitch mode"] = "Fake pitch mode", ["Fake Pitch A"] = "Fake pitch A", ["Fake Pitch B"] = "Fake pitch B",
         ["Fake Pitch offset"] = "Fake pitch offset", ["Fake Pitch step"] = "Fake pitch step",
         ["Defensive enabled"] = "Enable defensive mode", ["Def trigger"] = "Defensive trigger",
@@ -6122,6 +6300,12 @@ do
         end))
         W.aaAbMode = regLoc(sL.dropdown(T("Anti-brute mode"), {"Flip side", "Flip + vary"}, Settings.aa.abMode, function(v) Settings.aa.abMode = v end))
         W.aaAbReset = regLoc(sL.slider(T("Anti-brute reset"), 0, 30, Settings.aa.abReset, "s", function(v) Settings.aa.abReset = v end))
+        W.aaAi = regLoc(sL.toggle(T("AI Anti-Aim"), Settings.aa.aiAA, function(v) Settings.aa.aiAA = v; syncAAVis() end))
+        W.aaAiHold = regLoc(sL.slider(T("AI style hold"), 2, 20, Settings.aa.aiHold, "s", function(v) Settings.aa.aiHold = v end))
+        W.aaAiNow = sL.label("")
+        W.aaAiBest1 = sL.label("")
+        W.aaAiBest2 = sL.label("")
+        W.aaAiReset = regLoc(sL.button(T("Reset AI AA"), function() AntiAim.aiReset(); notifyToast("AI AA memory reset") end))
 
 
         local DEF_FLICK = {
@@ -6313,6 +6497,8 @@ do
             W.aaAfK.setVisible(af); W.aaAfC.setVisible(af); W.aaAfS.setVisible(af); W.aaAfT.setVisible(af)
             local abOn = Settings.aa.antiBrute == true
             W.aaAbMode.setVisible(abOn); W.aaAbReset.setVisible(abOn)
+            local aiOn = Settings.aa.aiAA == true
+            W.aaAiHold.setVisible(aiOn); W.aaAiReset.setVisible(aiOn)
 
             W.pPM.setVisible(isN); W.pPA.setVisible(isN); W.pPB.setVisible(isN and p.pitchMode ~= "Fixed"); W.pPS.setVisible(isN and p.pitchMode ~= "Fixed")
             W.pYB.setVisible(isN); W.pYO.setVisible(isN); W.pYM.setVisible(isN)
@@ -6677,6 +6863,7 @@ do
         W.aaAf.set(a.airFreeze, true); W.aaAfK.set(a.airFreezeKey, true); W.aaAfC.set(a.airFreezeChoke, true)
         W.aaAfS.set(a.airFreezeShift, true); W.aaAfT.set(a.airFreezeTeleport, true)
         W.aaAb.set(a.antiBrute, true); W.aaAbMode.set(a.abMode, true); W.aaAbReset.set(a.abReset, true)
+        W.aaAi.set(a.aiAA, true); W.aaAiHold.set(a.aiHold, true)
 
         W.pPM.set(p.pitchMode, true); W.pPA.set(p.pitchA, true); W.pPB.set(p.pitchB, true); W.pPS.set(p.pitchStep, true)
         W.pYB.set(p.yawBase, true); W.pYO.set(p.yawOffset, true); W.pYM.set(p.yawMode, true)
@@ -6776,6 +6963,7 @@ do
         alive = false
         syncCursorUnlock(false)
         pcall(AiPeek.stop)
+        pcall(AntiAim.aiSave)
         AntiAim.release()
         RageCtrl.stop()
         Resolver.stop()
@@ -6892,6 +7080,12 @@ do
             W.rStatusLbl.set(Resolver.statusText)
             W.rTargetLbl.set(Resolver.targetText)
             W.rAiLbl.set(Settings.resolver.mode == "AI" and Resolver.ai.summary() or "")
+            if Settings.aa.aiAA then
+                local aiNow, aiBest1, aiBest2 = AntiAim.aiSummary()
+                W.aaAiNow.set(aiNow); W.aaAiBest1.set(aiBest1); W.aaAiBest2.set(aiBest2)
+            else
+                W.aaAiNow.set(""); W.aaAiBest1.set(""); W.aaAiBest2.set("")
+            end
             if Settings.rage.aiPeek then
                 local peekText = AiPeek.describe()
                 if not AiPeek.canMove then peekText = peekText .. " · " .. T("Movement not connected") end
