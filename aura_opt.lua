@@ -601,6 +601,7 @@ local function defaultSettings()
             spatialHitSnd = false,
             killSay = false,
             chatCmds = false,
+            noclip = false, noclipKey = "N", noclipMode = "Toggle",
             clantag = false, clantagPreset = "Aura", clantagCustom = "aura.lua", clantagAnim = "marquee", clantagSpeed = 300,
             perfMode = false, autoPerf = true, clear3d = true,
         },
@@ -661,7 +662,7 @@ do
             },
         },
         misc = {
-            enums = { hitPreset = HIT_PRESET_OPTS, killPreset = SOUND_PRESETS, clantagPreset = CLANTAG_PRESETS, clantagAnim = CLANTAG_ANIMS },
+            enums = { hitPreset = HIT_PRESET_OPTS, killPreset = SOUND_PRESETS, clantagPreset = CLANTAG_PRESETS, clantagAnim = CLANTAG_ANIMS, noclipMode = KEY_MODES },
             ranges = { hitVol = {10, 300}, hitPitch = {50, 200}, killVol = {10, 300}, clantagSpeed = {100, 1000} },
         },
     }
@@ -726,6 +727,7 @@ local function perfOn() return autoPerf or Settings.misc.perfMode == true end
 local alive = true
 local Resolver, RageCtrl, AntiAim, Visuals, AudioChat, ConfigMgr = {}, {}, {}, {}, {}, {}
 local AiPeek = {}
+local Noclip = { active = false }
 
 do
     local DB_KEY = "aura.v1.library." .. tostring(USER_ID)
@@ -3423,6 +3425,84 @@ do
     end
 end
 
+-- Noclip: while active, every part of the local character stops colliding right before each
+-- physics step (RunService.Stepped). The Humanoid keeps standing on floors through its own
+-- ground raycasts, so only walls and props are passed through. Parts are restored on release.
+do
+    local conn, toggled, prevDown = nil, false, false
+    local touched = setmetatable({}, { __mode = "k" })
+    local parts, partsChar, partsAt = {}, nil, 0
+
+    local function refreshParts(ch, now)
+        if ch == partsChar and now < partsAt then return end
+        partsChar, partsAt = ch, now + 0.5
+        table.clear(parts)
+        for _, d in ipairs(ch:GetDescendants()) do
+            if d:IsA("BasePart") then parts[#parts + 1] = d end
+        end
+    end
+
+    local function step()
+        if not Noclip.active then return end
+        local ch = localPlayer and safeGet(localPlayer, "Character")
+        if not ch then return end
+        refreshParts(ch, nowTime())
+        for i = 1, #parts do
+            local part = parts[i]
+            if part.CanCollide then
+                touched[part] = true
+                part.CanCollide = false
+            end
+        end
+    end
+
+    local function restore()
+        for part in pairs(touched) do
+            if part.Parent then pcall(function() part.CanCollide = true end) end
+        end
+        table.clear(touched)
+    end
+
+    local function setActive(want)
+        if want == Noclip.active then return end
+        Noclip.active = want
+        if type(movement) == "table" and type(movement.set_noclip) == "function" then
+            pcall(movement.set_noclip, want)
+        end
+        if want then
+            if not conn and Services.RunService then
+                local ok, c = pcall(function() return Services.RunService.Stepped:Connect(function() pcall(step) end) end)
+                if ok then conn = c end
+            end
+        else
+            if conn then pcall(function() conn:Disconnect() end); conn = nil end
+            restore()
+        end
+    end
+
+    function Noclip.tick()
+        local cfg = Settings.misc
+        if not cfg.noclip then
+            toggled, prevDown = false, false
+            setActive(false)
+            return
+        end
+        local down = keyHeld(cfg.noclipKey)
+        if cfg.noclipMode == "Hold" then
+            toggled = down
+        elseif down and not prevDown then
+            toggled = not toggled
+        end
+        prevDown = down
+        setActive(toggled)
+    end
+
+    function Noclip.stop()
+        toggled, prevDown = false, false
+        setActive(false)
+    end
+end
+
 do
     local accentCol = ACCENTS.Aura
 
@@ -4937,6 +5017,10 @@ do
                     list[#list + 1] = "Air freeze"
                     list[#list + 1] = "[hold]"
                 end
+                if Noclip.active then
+                    list[#list + 1] = "Noclip"
+                    list[#list + 1] = Settings.misc.noclipMode == "Hold" and "[hold]" or "[on]"
+                end
                 if rg.enabled and AiPeek.state ~= "idle" then
                     list[#list + 1] = "AI peek"
                     list[#list + 1] = tostring(AiPeek.state)
@@ -6126,6 +6210,7 @@ do
         ["Override Killsound"] = "Заменить Killsound", ["Killsound preset"] = "Пресет Killsound",
         ["Killsound volume"] = "Громкость Killsound", ["3D Spatial Hit sound"] = "3D звук на цели",
         ["Kill Say"] = "Kill Say в чат", ["Chat commands (!stats)"] = "Команды в чат (!stats, !bench)",
+        ["Noclip"] = "Ноклип", ["Noclip key"] = "Клавиша ноклипа", ["Noclip key mode"] = "Режим клавиши ноклипа",
         ["Enable Clantag"] = "Включить клантег", ["Clantag preset"] = "Пресет клантега",
         ["Custom clantag"] = "Свой клантег", ["Clantag animation"] = "Анимация клантега",
         ["Clantag speed"] = "Скорость клантега", ["Performance mode"] = "Режим производительности", ["Language"] = "Язык интерфейса",
@@ -6886,6 +6971,9 @@ do
         W.mSpat = regLoc(sL.toggle(T("3D Spatial Hit sound"), Settings.misc.spatialHitSnd, function(v) Settings.misc.spatialHitSnd = v end))
         W.mKsay = regLoc(sL.toggle(T("Kill Say"), Settings.misc.killSay, function(v) Settings.misc.killSay = v end))
         W.mCmds = regLoc(sL.toggle(T("Chat commands (!stats)"), Settings.misc.chatCmds, function(v) Settings.misc.chatCmds = v end))
+        W.mNc = regLoc(sL.toggle(T("Noclip"), Settings.misc.noclip, function(v) Settings.misc.noclip = v end))
+        W.mNcK = regLoc(sL.keybind(T("Noclip key"), Settings.misc.noclipKey, function(k) Settings.misc.noclipKey = k end))
+        W.mNcM = regLoc(sL.dropdown(T("Noclip key mode"), {"Toggle", "Hold"}, Settings.misc.noclipMode, function(v) Settings.misc.noclipMode = v end))
 
         W.mCtEn = regLoc(sR.toggle(T("Enable Clantag"), Settings.misc.clantag, function(v) Settings.misc.clantag = v; AudioChat.applyClantag() end))
         W.mCtPre = regLoc(sR.dropdown(T("Clantag preset"), CLANTAG_PRESETS, Settings.misc.clantagPreset, function(v) Settings.misc.clantagPreset = v; AudioChat.applyClantag() end))
@@ -7097,6 +7185,7 @@ do
         W.mHitVol.set(m.hitVol, true); W.mHitPit.set(m.hitPitch, true)
         W.mKillEn.set(m.overrideKillSnd, true); W.mKillPre.set(m.killPreset, true); W.mKillVol.set(m.killVol, true)
         W.mSpat.set(m.spatialHitSnd, true); W.mKsay.set(m.killSay, true); W.mCmds.set(m.chatCmds, true)
+        W.mNc.set(m.noclip, true); W.mNcK.set(m.noclipKey, true); W.mNcM.set(m.noclipMode, true)
         W.mCtEn.set(m.clantag, true); W.mCtPre.set(m.clantagPreset, true); W.mCtCus.set(m.clantagCustom, true)
         W.mCtAnim.set(m.clantagAnim, true); W.mCtSpd.set(m.clantagSpeed, true)
         W.mPerfMode.set(m.perfMode, true); W.mAutoPerf.set(m.autoPerf, true); W.mClear3d.set(m.clear3d, true)
@@ -7148,6 +7237,7 @@ do
         alive = false
         syncCursorUnlock(false)
         pcall(AiPeek.stop)
+        pcall(Noclip.stop)
         pcall(AntiAim.aiSave)
         AntiAim.release()
         RageCtrl.stop()
@@ -7172,6 +7262,7 @@ do
         safeRun("AntiAim", AntiAim.tick)
         local t3 = os.clock()
         safeRun("AiPeek", AiPeek.tick)
+        safeRun("Noclip", Noclip.tick)
         local t4 = os.clock()
         endFrame()
         Perf.res = Perf.res * 0.95 + (t1 - t0) * 50
