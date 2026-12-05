@@ -533,7 +533,7 @@ local function defaultSettings()
             airFreeze = false, airFreezeKey = "F", airFreezeChoke = 14,
             airFreezeShift = true, airFreezeTeleport = true,
             antiBrute = true, abMode = "Flip + vary", abReset = 8,
-            aiAA = false, aiHold = 6, antiRes = false,
+            aiAA = false, aiHold = 6, antiRes = false, antiResSides = true,
             profiles = profiles,
         },
         visuals = {
@@ -2730,11 +2730,25 @@ do
     local ANTIRES_MAGS = { 16, 41, 45, 71, 75 }
     local ANTIRES_FAKE = 70
     local ar = { side = 1, mag = 45, yawSide = 1, yawK = 1, nextTick = 0, lastExposed = false,
-        pendingFlip = false, rerolls = 0, shots = 0, lastShotTick = -100 }
+        pendingFlip = false, rerolls = 0, shots = 0, lastShotTick = -100, dir = "Back" }
+    -- Auto sides: the body turns back / left / right of the target. A left <-> right turn is a
+    -- yaw jump big enough that resolvers treat it as defensive and hold the old angle, while
+    -- the desync side flips at the same moment.
+    local ANTIRES_DIR_YAW = { Back = 0, Left = -90, Right = 90 }
+    local function pickDir(forceChange)
+        if forceChange then
+            if ar.dir == "Back" then return (math.random() < 0.5) and "Left" or "Right" end
+            return (ar.dir == "Left") and "Right" or "Left"
+        end
+        local r = math.random()
+        return r < 0.5 and "Back" or (r < 0.75 and "Left" or "Right")
+    end
     AntiAim.antiResOn = false
 
     local function antiResReroll(tc, flip)
         ar.side = flip and -ar.side or ((math.random() < 0.5) and -1 or 1)
+        -- Sides change on every forced flip, and only now and then on the timed re-rolls.
+        if flip then ar.dir = pickDir(true) elseif math.random() < 0.2 then ar.dir = pickDir(false) end
         local mag = ar.mag
         while mag == ar.mag do mag = ANTIRES_MAGS[math.random(1, #ANTIRES_MAGS)] end
         ar.mag = mag
@@ -2767,8 +2781,9 @@ do
 
     function AntiAim.antiResStatus()
         if not AntiAim.antiResOn then return "Anti-resolver: idle" end
-        return string.format("Anti-resolver: %s %d° · re-rolls %d · enemy shots %d",
-            ar.side < 0 and "L" or "R", ar.mag, ar.rerolls, ar.shots)
+        local dir = Settings.aa.antiResSides and (" · " .. ar.dir) or ""
+        return string.format("Anti-resolver: %s %d°%s · re-rolls %d · enemy shots %d",
+            ar.side < 0 and "L" or "R", ar.mag, dir, ar.rerolls, ar.shots)
     end
 
     local ab = { stage = 0, flip = false, lastTrigger = 0, lastTriggerTick = -100, lastHp = nil, carry = false, keepUntil = -10 }
@@ -3000,6 +3015,7 @@ do
             yawBase = "camera"
         end
         local yaw = baseYaw + prof.yawOffset + yawMod
+        if antiOn and cfg.antiResSides and not manualDir then yaw = yaw + ANTIRES_DIR_YAW[ar.dir] end
 
         local manualYaw = manualDir and MANUAL_YAW[manualDir]
         if manualYaw then
@@ -6044,7 +6060,7 @@ do
         ["Config code"] = "Код конфига", ["Export code"] = "Экспорт в код", ["Import code"] = "Импорт из кода",
         ["Reset AI memory"] = "Сбросить память AI",
         ["AI Anti-Aim"] = "AI антиаим", ["AI style hold"] = "AI: держать стиль", ["Reset AI AA"] = "Сбросить AI антиаим",
-        ["Anti-resolver"] = "Анти-резольвер",
+        ["Anti-resolver"] = "Анти-резольвер", ["Anti-resolver: auto sides"] = "Анти-резольвер: авто-стороны",
         ["Enable AI Peek"] = "Включить AI Peek", ["AI Peek key"] = "Клавиша AI Peek",
         ["Peek distance"] = "Дальность пика", ["Scan points"] = "Точек на сторону",
         ["Peek min damage"] = "Мин. урон для пика", ["Scan body"] = "Учитывать тело",
@@ -6076,6 +6092,7 @@ do
         ["Anti-brute reset"] = "Anti-brute-force reset delay",
         ["AI Anti-Aim"] = "AI anti-aim (learning)", ["AI style hold"] = "AI style hold time",
         ["Reset AI AA"] = "Reset AI anti-aim memory", ["Anti-resolver"] = "Anti-resolver (unpredictable desync)",
+        ["Anti-resolver: auto sides"] = "Anti-resolver: turn left / right",
         ["Fake Pitch mode"] = "Fake pitch mode", ["Fake Pitch A"] = "Fake pitch A", ["Fake Pitch B"] = "Fake pitch B",
         ["Fake Pitch offset"] = "Fake pitch offset", ["Fake Pitch step"] = "Fake pitch step",
         ["Defensive enabled"] = "Enable defensive mode", ["Def trigger"] = "Defensive trigger",
@@ -6381,6 +6398,7 @@ do
         W.aaAiBest2 = sL.label("")
         W.aaAiReset = regLoc(sL.button(T("Reset AI AA"), function() AntiAim.aiReset(); notifyToast("AI AA memory reset") end))
         W.aaAntiRes = regLoc(sL.toggle(T("Anti-resolver"), Settings.aa.antiRes, function(v) Settings.aa.antiRes = v end))
+        W.aaAntiResSides = regLoc(sL.toggle(T("Anti-resolver: auto sides"), Settings.aa.antiResSides, function(v) Settings.aa.antiResSides = v end))
         W.aaAntiResLbl = sL.label("")
 
 
@@ -6939,7 +6957,7 @@ do
         W.aaAf.set(a.airFreeze, true); W.aaAfK.set(a.airFreezeKey, true); W.aaAfC.set(a.airFreezeChoke, true)
         W.aaAfS.set(a.airFreezeShift, true); W.aaAfT.set(a.airFreezeTeleport, true)
         W.aaAb.set(a.antiBrute, true); W.aaAbMode.set(a.abMode, true); W.aaAbReset.set(a.abReset, true)
-        W.aaAi.set(a.aiAA, true); W.aaAiHold.set(a.aiHold, true); W.aaAntiRes.set(a.antiRes, true)
+        W.aaAi.set(a.aiAA, true); W.aaAiHold.set(a.aiHold, true); W.aaAntiRes.set(a.antiRes, true); W.aaAntiResSides.set(a.antiResSides, true)
 
         W.pPM.set(p.pitchMode, true); W.pPA.set(p.pitchA, true); W.pPB.set(p.pitchB, true); W.pPS.set(p.pitchStep, true)
         W.pYB.set(p.yawBase, true); W.pYO.set(p.yawOffset, true); W.pYM.set(p.yawMode, true)
