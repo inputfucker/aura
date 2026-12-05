@@ -533,7 +533,7 @@ local function defaultSettings()
             airFreeze = false, airFreezeKey = "F", airFreezeChoke = 14,
             airFreezeShift = true, airFreezeTeleport = true,
             antiBrute = true, abMode = "Flip + vary", abReset = 8,
-            aiAA = false, aiHold = 6,
+            aiAA = false, aiHold = 6, antiRes = false,
             profiles = profiles,
         },
         visuals = {
@@ -2443,7 +2443,7 @@ do
         local v = Settings.visuals
         if v.peekBanner or v.r3dServerHead then return true end
         if not cfg.enabled then return false end
-        if cfg.aiAA then return true end
+        if cfg.aiAA or cfg.antiRes then return true end
         for _, name in ipairs(AA_STATES) do
             local p = cfg.profiles[name]
             if p and (name == "Global" or p.enabled)
@@ -2574,8 +2574,9 @@ do
         ["5way"] = { yawMode = "5-Way", amp = 42, step = 2, inverter = "Alternate", desync = 64 },
         random = { yawMode = "Random", amp = 45, step = 3, inverter = "Timed", desync = 72 },
         sway = { yawMode = "Sway", amp = 40, step = 4, inverter = "Left", desync = 86 },
+        antires = { anti = true },
     }
-    local AIAA_ORDER = { "static_l", "static_r", "center", "wide", "3way", "5way", "random", "sway" }
+    local AIAA_ORDER = { "static_l", "static_r", "center", "wide", "3way", "5way", "random", "sway", "antires" }
     local AIAA_CTX = {
         Global = "Stand", Standing = "Stand", Slow = "Stand", Moving = "Move",
         Crouching = "Crouch", ["Crouch moving"] = "Crouch", Air = "Air", ["Air crouch"] = "Air",
@@ -2718,6 +2719,58 @@ do
         return AIAA_ARMS[aiAA.cur[ctx]]
     end
 
+    -- Anti-resolver: makes the real head position hard to predict for enemy resolvers.
+    --  * real and fake desync on opposite sides, so animation (LBY / anim desync) guesses pick
+    --    the wrong side;
+    --  * magnitudes kept between the angles resolvers brute-force (0, ±29, ±58, ±86);
+    --  * side, magnitude and yaw jitter side re-rolled after an irregular number of ticks, so
+    --    jitter-phase prediction and per-angle hit memory go stale;
+    --  * forced side flip when the head becomes exposed, when we take damage and on enemy shots
+    --    (if the place sends shot events), so the shooter's resolver works from an old angle.
+    local ANTIRES_MAGS = { 16, 41, 45, 71, 75 }
+    local ANTIRES_FAKE = 70
+    local ar = { side = 1, mag = 45, yawSide = 1, yawK = 1, nextTick = 0, lastExposed = false,
+        pendingFlip = false, rerolls = 0, shots = 0, lastShotTick = -100 }
+    AntiAim.antiResOn = false
+
+    local function antiResReroll(tc, flip)
+        ar.side = flip and -ar.side or ((math.random() < 0.5) and -1 or 1)
+        local mag = ar.mag
+        while mag == ar.mag do mag = ANTIRES_MAGS[math.random(1, #ANTIRES_MAGS)] end
+        ar.mag = mag
+        ar.yawSide = (math.random() < 0.5) and -1 or 1
+        ar.yawK = 0.5 + math.random() * 0.5
+        ar.nextTick = tc + math.random(3, 11)
+        ar.rerolls = ar.rerolls + 1
+    end
+
+    -- Returns real side (-1/1), desync magnitude and yaw jitter offset for this tick.
+    local function antiResStep(tc, exposed, amp)
+        if ar.pendingFlip or (exposed and not ar.lastExposed) then
+            ar.pendingFlip = false
+            antiResReroll(tc, true)
+        elseif tc >= ar.nextTick or tc < ar.nextTick - 64 then
+            antiResReroll(tc, false)
+        end
+        ar.lastExposed = exposed
+        return ar.side, ar.mag, ar.yawSide * amp * ar.yawK
+    end
+
+    -- Called for enemy shot events: flip while our head is exposed (debounced, one per 3 ticks).
+    function AntiAim.onEnemyShot()
+        ar.shots = ar.shots + 1
+        local tc = curTick()
+        if not AntiAim.antiResOn or not AntiAim.serverExposed or tc - ar.lastShotTick < 3 then return end
+        ar.lastShotTick = tc
+        ar.pendingFlip = true
+    end
+
+    function AntiAim.antiResStatus()
+        if not AntiAim.antiResOn then return "Anti-resolver: idle" end
+        return string.format("Anti-resolver: %s %d° · re-rolls %d · enemy shots %d",
+            ar.side < 0 and "L" or "R", ar.mag, ar.rerolls, ar.shots)
+    end
+
     local ab = { stage = 0, flip = false, lastTrigger = 0, lastTriggerTick = -100, lastHp = nil, carry = false, keepUntil = -10 }
     local AB_MAGS = { 86, 44, 72, 60 }
     local AB_DEBOUNCE_TICKS = 6
@@ -2749,6 +2802,7 @@ do
 
     function AntiAim.onLocalDeath()
         aiAAFail(2)
+        ar.pendingFlip = true
         triggerAntiBrute("killed", curTick())
         ab.carry = ab.stage > 0
     end
@@ -2772,6 +2826,7 @@ do
         local hp = localHealth()
         if hp and ab.lastHp and hp < ab.lastHp and hp > 0 then
             aiAAFail((ab.lastHp - hp) >= 60 and 1.5 or 1)
+            ar.pendingFlip = true
             triggerAntiBrute(string.format("took %d dmg", roundInt(ab.lastHp - hp)), tc)
         end
         ab.lastHp = hp
@@ -2910,9 +2965,17 @@ do
         local pitch = (prof.pitchMode == "Off") and nil or clampPitch(waveVal(prof.pitchMode, prof.pitchA, prof.pitchB, math.abs(prof.pitchA - prof.pitchB) * 0.5, prof.pitchStep, elapsed, nil, "pitch"))
         -- AI anti-aim replaces the profile's yaw modifier, inverter and desync with its current style.
         local aiArm = aiAAStep(cfg, exposed)
+        -- Anti-resolver runs when AI AA picks it, or on its own when AI AA is off.
+        local antiOn = (aiArm ~= nil and aiArm.anti == true) or (aiArm == nil and cfg.antiRes == true)
+        AntiAim.antiResOn = antiOn
+        local styleArm = (aiArm and not aiArm.anti) and aiArm or nil
+        local arSide, arMag, arYaw
+        if antiOn then arSide, arMag, arYaw = antiResStep(tc, exposed, math.max(prof.yawAmp, 20)) end
         local yawMod
-        if aiArm then
-            yawMod = waveVal(aiArm.yawMode, -aiArm.amp, aiArm.amp, aiArm.amp, aiArm.step, elapsed, nil, "aiyaw")
+        if antiOn then
+            yawMod = arYaw
+        elseif styleArm then
+            yawMod = waveVal(styleArm.yawMode, -styleArm.amp, styleArm.amp, styleArm.amp, styleArm.step, elapsed, nil, "aiyaw")
         elseif prof.yawMode == "Sine" then
             -- Time-based sway inspired by iq.lua.
             yawMod = math.sin(nowTime() * math.pi * 2 * math.clamp(prof.sineHz or 3, 0.2, 20)) * prof.yawAmp
@@ -2944,8 +3007,8 @@ do
             baseYaw = wrapDeg(manualYaw - 180)
         end
 
-        local invMode = aiArm and aiArm.inverter or prof.inverter
-        local invStep = aiArm and aiArm.step or prof.desyncStep
+        local invMode = styleArm and styleArm.inverter or prof.inverter
+        local invStep = styleArm and styleArm.step or prof.desyncStep
         local inverted = invMode == "Right"
             or (invMode == "Alternate" and (math.floor(elapsed / math.max(1, invStep)) % 2 == 1))
         if invMode == "Timed" then
@@ -2960,7 +3023,10 @@ do
             inverted = timedInv.state
         end
         local usedFree = nil
-        if prof.freestanding and not manualDir and fSide then
+        if antiOn then
+            -- Freestanding is predictable (resolvers check wall sides), so anti-resolver owns the side.
+            inverted = arSide < 0
+        elseif prof.freestanding and not manualDir and fSide then
             usedFree = fSide
             inverted = (fSide == "Right")
         end
@@ -2971,7 +3037,7 @@ do
         end
         local abMag = nil
         -- With AI AA on, the AI does the switching after hits, so anti-brute is not applied on top.
-        if cfg.antiBrute and ab.stage > 0 and not aiArm then
+        if cfg.antiBrute and ab.stage > 0 and not aiArm and not antiOn then
             if ab.flip and not usedFree then inverted = not inverted end
             if cfg.abMode == "Flip + vary" then abMag = AB_MAGS[(ab.stage - 1) % #AB_MAGS + 1] end
         end
@@ -3035,7 +3101,11 @@ do
         aaSet("override_body_yaw", true)
         aaSet("override_inverter", inverted)
 
-        if not aiArm and prof.desyncMode == "Explicit" and type(aa.override_desync) == "function" then
+        if antiOn and type(aa.override_desync) == "function" then
+            -- Real on our side, fake on the other one.
+            local sign = inverted and -1 or 1
+            aaSet("override_desync", arMag * sign, -ANTIRES_FAKE * sign)
+        elseif not aiArm and not antiOn and prof.desyncMode == "Explicit" and type(aa.override_desync) == "function" then
             local sign = inverted and -1 or 1
             local real, fake = prof.real, prof.fake
             if abMag then
@@ -3046,8 +3116,10 @@ do
             aaSet("override_desync", real * sign, fake * sign)
         else
             local left, right = prof.left, prof.right
-            if aiArm then
-                left, right = aiArm.desync, aiArm.desync
+            if styleArm then
+                left, right = styleArm.desync, styleArm.desync
+            elseif antiOn then
+                left, right = arMag, arMag
             elseif abMag then
                 left, right = abMag, abMag
             end
@@ -3351,7 +3423,7 @@ do
         indAlpha = 0, stateCur = nil, statePrev = nil, stateT = 1, stateLine = 0,
         tags = {}, metaCol = nil, activeTags = {}, items = {},
     }
-    local TAG_ORDER = { "AF", "DEF", "PEEK", "DMG", "BAIM", "SAFE", "HC", "DT", "CHK", "AB", "AI", "FS" }
+    local TAG_ORDER = { "AF", "DEF", "PEEK", "DMG", "BAIM", "SAFE", "HC", "DT", "CHK", "AB", "AI", "AR", "FS" }
     local widthCache, widthCacheSize = {}, 0
     local WHITE = Color3.new(1, 1, 1)
 
@@ -4741,8 +4813,9 @@ do
                 active.DT = RageCtrl.state.dtPct >= 99 and "DT" or ("DT:" .. tostring(RageCtrl.state.dtPct) .. "%")
             end
             if RageCtrl.state.choke > 0 then active.CHK = "CHK:" .. tostring(RageCtrl.state.choke) end
-            if Settings.aa.antiBrute and AntiAim.abStage > 0 and not AntiAim.aiArm then active.AB = "AB:" .. tostring(AntiAim.abStage) end
+            if Settings.aa.antiBrute and AntiAim.abStage > 0 and not AntiAim.aiArm and not AntiAim.antiResOn then active.AB = "AB:" .. tostring(AntiAim.abStage) end
             if Settings.aa.enabled and AntiAim.aiArm then active.AI = "AI:" .. AntiAim.aiArm end
+            if Settings.aa.enabled and AntiAim.antiResOn then active.AR = "AR" end
             if AntiAim.lastFreeSide then active.FS = "FS:" .. (AntiAim.lastFreeSide == "Left" and "L" or "R") end
 
             local targetMeta = AntiAim.lastAirFreeze and Color3.fromRGB(85, 225, 255)
@@ -5971,6 +6044,7 @@ do
         ["Config code"] = "Код конфига", ["Export code"] = "Экспорт в код", ["Import code"] = "Импорт из кода",
         ["Reset AI memory"] = "Сбросить память AI",
         ["AI Anti-Aim"] = "AI антиаим", ["AI style hold"] = "AI: держать стиль", ["Reset AI AA"] = "Сбросить AI антиаим",
+        ["Anti-resolver"] = "Анти-резольвер",
         ["Enable AI Peek"] = "Включить AI Peek", ["AI Peek key"] = "Клавиша AI Peek",
         ["Peek distance"] = "Дальность пика", ["Scan points"] = "Точек на сторону",
         ["Peek min damage"] = "Мин. урон для пика", ["Scan body"] = "Учитывать тело",
@@ -6001,7 +6075,7 @@ do
         ["Anti-bruteforce"] = "Anti-brute-force", ["Anti-brute mode"] = "Anti-brute-force mode",
         ["Anti-brute reset"] = "Anti-brute-force reset delay",
         ["AI Anti-Aim"] = "AI anti-aim (learning)", ["AI style hold"] = "AI style hold time",
-        ["Reset AI AA"] = "Reset AI anti-aim memory",
+        ["Reset AI AA"] = "Reset AI anti-aim memory", ["Anti-resolver"] = "Anti-resolver (unpredictable desync)",
         ["Fake Pitch mode"] = "Fake pitch mode", ["Fake Pitch A"] = "Fake pitch A", ["Fake Pitch B"] = "Fake pitch B",
         ["Fake Pitch offset"] = "Fake pitch offset", ["Fake Pitch step"] = "Fake pitch step",
         ["Defensive enabled"] = "Enable defensive mode", ["Def trigger"] = "Defensive trigger",
@@ -6306,6 +6380,8 @@ do
         W.aaAiBest1 = sL.label("")
         W.aaAiBest2 = sL.label("")
         W.aaAiReset = regLoc(sL.button(T("Reset AI AA"), function() AntiAim.aiReset(); notifyToast("AI AA memory reset") end))
+        W.aaAntiRes = regLoc(sL.toggle(T("Anti-resolver"), Settings.aa.antiRes, function(v) Settings.aa.antiRes = v end))
+        W.aaAntiResLbl = sL.label("")
 
 
         local DEF_FLICK = {
@@ -6863,7 +6939,7 @@ do
         W.aaAf.set(a.airFreeze, true); W.aaAfK.set(a.airFreezeKey, true); W.aaAfC.set(a.airFreezeChoke, true)
         W.aaAfS.set(a.airFreezeShift, true); W.aaAfT.set(a.airFreezeTeleport, true)
         W.aaAb.set(a.antiBrute, true); W.aaAbMode.set(a.abMode, true); W.aaAbReset.set(a.abReset, true)
-        W.aaAi.set(a.aiAA, true); W.aaAiHold.set(a.aiHold, true)
+        W.aaAi.set(a.aiAA, true); W.aaAiHold.set(a.aiHold, true); W.aaAntiRes.set(a.antiRes, true)
 
         W.pPM.set(p.pitchMode, true); W.pPA.set(p.pitchA, true); W.pPB.set(p.pitchB, true); W.pPS.set(p.pitchStep, true)
         W.pYB.set(p.yawBase, true); W.pYO.set(p.yawOffset, true); W.pYM.set(p.yawMode, true)
@@ -7028,6 +7104,18 @@ do
         return myName ~= nil and tostring(safeGet(ref, "Name") or ref) == tostring(myName)
     end
 
+    -- Enemy shot events, if this place sends them: the anti-resolver flips side on each enemy shot
+    -- while our head is exposed. Unknown event names are ignored.
+    local function onEnemyShot(e)
+        if not alive or type(e) ~= "table" then return end
+        local shooter = e.attacker or e.shooter or e.player or e.userid or e.entity
+        if shooter == nil or isLocalRef(shooter) then return end
+        pcall(AntiAim.onEnemyShot)
+    end
+    for _, evName in ipairs({ "weapon_fire", "bullet_impact" }) do
+        pcall(client.set_event_callback, evName, onEnemyShot)
+    end
+
     client.set_event_callback("player_death", function(e)
         if not alive or type(e) ~= "table" then return end
         pcall(AudioChat.onDeath, e)
@@ -7086,6 +7174,7 @@ do
             else
                 W.aaAiNow.set(""); W.aaAiBest1.set(""); W.aaAiBest2.set("")
             end
+            W.aaAntiResLbl.set((Settings.aa.enabled and AntiAim.antiResOn) and AntiAim.antiResStatus() or "")
             if Settings.rage.aiPeek then
                 local peekText = AiPeek.describe()
                 if not AiPeek.canMove then peekText = peekText .. " · " .. T("Movement not connected") end
