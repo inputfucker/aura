@@ -518,7 +518,7 @@ local function defaultSettings()
             lethalBaim = true, lethalHp = 45,
             forceBaimKey = "B", forceBaimMode = "Toggle",
             forceSafeKey = "V", forceSafeMode = "Toggle",
-            wallbangGate = true, minWallbangDmg = 18,
+            wallbangGate = true, minWallbangDmg = 18, wbLethal = true, wbOnlyLethal = false, wbHc = 0,
             aiPeek = false, aiPeekKey = "None", aiPeekRange = 6, aiPeekPoints = 4, aiPeekMinDmg = 25,
             aiPeekBody = true, aiPeekDT = true, aiPeekReturnMs = 120, aiPeekShow = true,
         },
@@ -634,7 +634,7 @@ do
         rage = {
             enums = { minDmgMode = KEY_MODES, forceBaimMode = KEY_MODES, forceSafeMode = KEY_MODES },
             ranges = {
-                minDmgVal = {1, 120}, airDmg = {1, 120}, airHc = {0, 100}, lethalHp = {5, 100}, minWallbangDmg = {1, 100},
+                minDmgVal = {1, 120}, airDmg = {1, 120}, airHc = {0, 100}, lethalHp = {5, 100}, minWallbangDmg = {1, 100}, wbHc = {0, 100},
                 aiPeekRange = {2, 12}, aiPeekPoints = {2, 6}, aiPeekMinDmg = {1, 120}, aiPeekReturnMs = {0, 500},
             },
         },
@@ -2193,6 +2193,7 @@ do
 
         local cfg = Settings.rage
         if not cfg.enabled then
+            RageCtrl.state.wbInfo = nil
             if owned.dmg or owned.hc or owned.baim or owned.safe then RageCtrl.stop() end
             return
         end
@@ -2221,7 +2222,7 @@ do
                 end
                 if cfg.wallbangGate and tgt and type(rage.get_damage) == "function" then
                     local tcNow = curTick()
-                    if wbCache.tgt == tgt and wbCache.part == hitPart and tcNow >= wbCache.tick and tcNow - wbCache.tick < (perfOn() and 8 or 4) then
+                    if wbCache.tgt == tgt and wbCache.part == hitPart and tcNow >= wbCache.tick and tcNow - wbCache.tick < (perfOn() and 4 or 2) then
                         RageCtrl.state.wallDmg = wbCache.val
                     else
                         local eye = getEyePos()
@@ -2238,11 +2239,25 @@ do
         end
 
         local wantDmg = dmgOn and cfg.minDmgVal or ((cfg.airOverride and isAir) and cfg.airDmg or nil)
-        if not wantDmg and cfg.wallbangGate and RageCtrl.state.wallDmg and RageCtrl.state.wallDmg.wb
-            and RageCtrl.state.wallDmg.dmg < cfg.minWallbangDmg then
-            wantDmg = cfg.minWallbangDmg
+        local wall = RageCtrl.state.wallDmg
+        local isWb = cfg.wallbangGate and wall ~= nil and wall.wb == true
+        RageCtrl.state.wbInfo = nil
+        if isWb then
+            -- Lethal: the shot through the wall kills, so it is never filtered out.
+            local lethal = tgtHp ~= nil and tgtHp > 0 and wall.dmg >= tgtHp
+            local hpNeed = tgtHp and tgtHp > 0 and math.ceil(tgtHp) or nil
+            if not wantDmg then
+                if cfg.wbOnlyLethal and hpNeed then
+                    -- Through walls only to finish: min damage = enemy health.
+                    wantDmg = hpNeed
+                elseif wall.dmg < cfg.minWallbangDmg and not (cfg.wbLethal and lethal) then
+                    wantDmg = (cfg.wbLethal and hpNeed) and math.min(cfg.minWallbangDmg, hpNeed) or cfg.minWallbangDmg
+                end
+            end
+            RageCtrl.state.wbInfo = { dmg = wall.dmg, lethal = lethal }
         end
         local wantHc = (cfg.airOverride and isAir) and cfg.airHc or nil
+        if isWb and cfg.wbHc > 0 and (wantHc == nil or cfg.wbHc > wantHc) then wantHc = cfg.wbHc end
         local wantBaim = (baimOn or (cfg.lethalBaim and tgtHp ~= nil and tgtHp > 0 and tgtHp <= cfg.lethalHp)) == true
         local wantSafe = safeOn == true
 
@@ -3439,7 +3454,7 @@ do
         indAlpha = 0, stateCur = nil, statePrev = nil, stateT = 1, stateLine = 0,
         tags = {}, metaCol = nil, activeTags = {}, items = {},
     }
-    local TAG_ORDER = { "AF", "DEF", "PEEK", "DMG", "BAIM", "SAFE", "HC", "DT", "CHK", "AB", "AI", "AR", "FS" }
+    local TAG_ORDER = { "AF", "DEF", "PEEK", "DMG", "WB", "BAIM", "SAFE", "HC", "DT", "CHK", "AB", "AI", "AR", "FS" }
     local widthCache, widthCacheSize = {}, 0
     local WHITE = Color3.new(1, 1, 1)
 
@@ -4822,6 +4837,8 @@ do
                 end
             end
             if RageCtrl.state.dmg then active.DMG = "DMG:" .. tostring(RageCtrl.state.dmg) end
+            local wb = RageCtrl.state.wbInfo
+            if wb then active.WB = "WB:" .. tostring(wb.dmg) .. (wb.lethal and "!" or "") end
             if RageCtrl.state.baim then active.BAIM = "BAIM" end
             if RageCtrl.state.safe then active.SAFE = "SAFE" end
             if RageCtrl.state.hc then active.HC = "HC:" .. tostring(RageCtrl.state.hc) end
@@ -5966,7 +5983,8 @@ do
         ["Lethal HP threshold"] = "Порог HP для BAim", ["Force BAim key"] = "Клавиша Force BAim",
         ["Key mode (BAIM)"] = "Режим клавиши BAIM", ["Force Safe key"] = "Клавиша Safe Point",
         ["Key mode (SAFE)"] = "Режим клавиши SAFE", ["Wallbang MinDmg gate"] = "Фильтр прострела",
-        ["Min wallbang dmg"] = "Мин. урон в прострел",
+        ["Min wallbang dmg"] = "Мин. урон в прострел", ["Allow lethal wallbang"] = "Прострел на добивание всегда",
+        ["Wallbang only if lethal"] = "Прострел только на добивание", ["Wallbang hitchance"] = "Хитшанс в прострел",
         ["State & Controls"] = "Состояния и клавиши", ["Angles & Defensive"] = "Углы и Дефенсив",
         ["Enable AA Builder"] = "Включить AA Builder", ["Edit state"] = "Состояние",
         ["Use own profile"] = "Свой профиль состояния", ["Slow speed limit"] = "Порог медл. шага",
@@ -6081,6 +6099,8 @@ do
         ["Force BAim key"] = "Force body aim key", ["Key mode (BAIM)"] = "Body aim key mode",
         ["Force Safe key"] = "Force safe point key", ["Key mode (SAFE)"] = "Safe point key mode",
         ["Wallbang MinDmg gate"] = "Filter low-damage wallbangs", ["Min wallbang dmg"] = "Minimum wallbang damage",
+        ["Allow lethal wallbang"] = "Always allow lethal wallbangs", ["Wallbang only if lethal"] = "Wallbang only to finish",
+        ["Wallbang hitchance"] = "Wallbang hit chance",
         ["Enable AA Builder"] = "Enable anti-aim builder", ["Edit state"] = "State to edit",
         ["Use own profile"] = "Use a separate profile", ["Slow speed limit"] = "Slow-walk speed limit",
         ["Show Fake ghost"] = "Show fake-angle ghost", ["Respect Manual AA"] = "Respect manual anti-aim",
@@ -6275,6 +6295,9 @@ do
         W.rgSafeM = regLoc(sR.dropdown(T("Key mode (SAFE)"), {"Toggle", "Hold"}, Settings.rage.forceSafeMode, function(v) Settings.rage.forceSafeMode = v end))
         W.rgWb = regLoc(sR.toggle(T("Wallbang MinDmg gate"), Settings.rage.wallbangGate, function(v) Settings.rage.wallbangGate = v; syncRageVis() end))
         W.rgWbD = regLoc(sR.slider(T("Min wallbang dmg"), 1, 100, Settings.rage.minWallbangDmg, "", function(v) Settings.rage.minWallbangDmg = v end))
+        W.rgWbL = regLoc(sR.toggle(T("Allow lethal wallbang"), Settings.rage.wbLethal, function(v) Settings.rage.wbLethal = v end))
+        W.rgWbO = regLoc(sR.toggle(T("Wallbang only if lethal"), Settings.rage.wbOnlyLethal, function(v) Settings.rage.wbOnlyLethal = v end))
+        W.rgWbH = regLoc(sR.slider(T("Wallbang hitchance"), 0, 100, Settings.rage.wbHc, "%", function(v) Settings.rage.wbHc = v end))
     end
 
     do
@@ -6926,6 +6949,7 @@ do
         W.rgBaimK.setVisible(on); W.rgBaimM.setVisible(on)
         W.rgSafeK.setVisible(on); W.rgSafeM.setVisible(on)
         W.rgWb.setVisible(on); W.rgWbD.setVisible(on and r.wallbangGate)
+        W.rgWbL.setVisible(on and r.wallbangGate); W.rgWbO.setVisible(on and r.wallbangGate); W.rgWbH.setVisible(on and r.wallbangGate)
         local pk = on and r.aiPeek == true
         W.pkEn.setVisible(on)
         W.pkKey.setVisible(pk); W.pkRange.setVisible(pk); W.pkPts.setVisible(pk); W.pkDmg.setVisible(pk)
@@ -6945,6 +6969,7 @@ do
         W.rgBaimK.set(rg.forceBaimKey, true); W.rgBaimM.set(rg.forceBaimMode, true)
         W.rgSafeK.set(rg.forceSafeKey, true); W.rgSafeM.set(rg.forceSafeMode, true)
         W.rgWb.set(rg.wallbangGate, true); W.rgWbD.set(rg.minWallbangDmg, true)
+        W.rgWbL.set(rg.wbLethal, true); W.rgWbO.set(rg.wbOnlyLethal, true); W.rgWbH.set(rg.wbHc, true)
         W.pkEn.set(rg.aiPeek, true); W.pkKey.set(rg.aiPeekKey, true); W.pkRange.set(rg.aiPeekRange, true)
         W.pkPts.set(rg.aiPeekPoints, true); W.pkDmg.set(rg.aiPeekMinDmg, true); W.pkBody.set(rg.aiPeekBody, true)
         W.pkDT.set(rg.aiPeekDT, true); W.pkRet.set(rg.aiPeekReturnMs, true); W.pkShow.set(rg.aiPeekShow, true)
