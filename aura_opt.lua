@@ -538,6 +538,7 @@ local function defaultSettings()
         },
         visuals = {
             watermark = true,
+            keybinds = true,
             indicators = true,
             arrows = true,
             peekBanner = true,
@@ -2140,6 +2141,8 @@ end
 
 do
     RageCtrl.state = { dmg = nil, hc = nil, baim = false, safe = false, dtPct = 0, choke = 0, speed = 0, wallDmg = nil }
+    -- Which rage keys are switched on right now (for the keybind list).
+    RageCtrl.keys = { dmg = false, baim = false, safe = false }
     local dmgToggle, baimToggle, safeToggle = false, false, false
     local prevDmgK, prevBaimK, prevSafeK = false, false, false
     local owned = { dmg = false, hc = false, baim = false, safe = false }
@@ -2194,6 +2197,7 @@ do
         local cfg = Settings.rage
         if not cfg.enabled then
             RageCtrl.state.wbInfo = nil
+            RageCtrl.keys.dmg, RageCtrl.keys.baim, RageCtrl.keys.safe = false, false, false
             if owned.dmg or owned.hc or owned.baim or owned.safe then RageCtrl.stop() end
             return
         end
@@ -2202,6 +2206,7 @@ do
         baimToggle, prevBaimK = evalKey(cfg.forceBaimKey, cfg.forceBaimMode, baimToggle, prevBaimK)
         safeToggle, prevSafeK = evalKey(cfg.forceSafeKey, cfg.forceSafeMode, safeToggle, prevSafeK)
         local dmgOn, baimOn, safeOn = dmgToggle, baimToggle, safeToggle
+        RageCtrl.keys.dmg, RageCtrl.keys.baim, RageCtrl.keys.safe = dmgOn == true, baimOn == true, safeOn == true
 
         local isAir = false
         if type(movement) == "table" and type(movement.is_grounded) == "function" then
@@ -3453,6 +3458,7 @@ do
         arrowsAlpha = 0, arrows = { Left = 0, Right = 0, Back = 0 }, arrowFree = 0,
         indAlpha = 0, stateCur = nil, statePrev = nil, stateT = 1, stateLine = 0,
         tags = {}, metaCol = nil, activeTags = {}, items = {},
+        kbAlpha = 0, kbList = {}, kbH = 0,
     }
     local TAG_ORDER = { "AF", "DEF", "PEEK", "DMG", "WB", "BAIM", "SAFE", "HC", "DT", "CHK", "AB", "AI", "AR", "FS" }
     local widthCache, widthCacheSize = {}, 0
@@ -4901,6 +4907,65 @@ do
             end
         end
 
+        -- Mini keybind list: binds that are switched on right now, with their value.
+        do
+            local list = hud.kbList
+            table.clear(list)
+            if cfg.keybinds then
+                local rg, keys = Settings.rage, RageCtrl.keys
+                if rg.enabled and keys.dmg then
+                    list[#list + 1] = "Min damage"
+                    list[#list + 1] = tostring(rg.minDmgVal) .. (rg.minDmgMode == "Hold" and " [hold]" or " [on]")
+                end
+                if rg.enabled and keys.baim then
+                    list[#list + 1] = "Force body aim"
+                    list[#list + 1] = rg.forceBaimMode == "Hold" and "[hold]" or "[on]"
+                end
+                if rg.enabled and keys.safe then
+                    list[#list + 1] = "Force safe point"
+                    list[#list + 1] = rg.forceSafeMode == "Hold" and "[hold]" or "[on]"
+                end
+                if Settings.aa.enabled and AntiAim.lastManual then
+                    list[#list + 1] = "Manual AA"
+                    list[#list + 1] = tostring(AntiAim.lastManual)
+                end
+                if Settings.aa.enabled and AntiAim.lastDef then
+                    list[#list + 1] = "Defensive"
+                    list[#list + 1] = "[active]"
+                end
+                if Settings.aa.enabled and AntiAim.lastAirFreeze then
+                    list[#list + 1] = "Air freeze"
+                    list[#list + 1] = "[hold]"
+                end
+                if rg.enabled and AiPeek.state ~= "idle" then
+                    list[#list + 1] = "AI peek"
+                    list[#list + 1] = tostring(AiPeek.state)
+                end
+            end
+            local n = #list / 2
+            hud.kbAlpha = ease(hud.kbAlpha, n > 0 and 1 or 0, 12, frameDt)
+            if n > 0 then hud.kbH = ease(hud.kbH, 24 + n * 16, 16, frameDt) end
+            if hud.kbAlpha > 0.01 and type(render.rect_filled) == "function" then
+                local A = hud.kbAlpha
+                local w, x, y = 190, 14, math.floor(sh * 0.42)
+                local h = math.floor(hud.kbH + 0.5)
+                drawFaded(render.rect_filled, A, x, y, w, h, Color3.fromRGB(16, 18, 26), 5, 10)
+                drawFaded(render.rect_filled, A, x + 6, y, w - 12, 2, accentCol, 1, 11)
+                if type(render.rect) == "function" then
+                    drawFaded(render.rect, A, x, y, w, h, Color3.fromRGB(50, 56, 74), 5, 1, 11)
+                end
+                drawFaded(render.text, A, x + math.floor(w / 2), y + 5, "keybinds", Color3.fromRGB(235, 240, 250), 12, true, true, 2, 12)
+                for i = 1, n do
+                    local ry = y + 22 + (i - 1) * 16
+                    if ry + 12 <= y + h then
+                        local val = list[i * 2]
+                        drawFaded(render.text, A, x + 9, ry, list[i * 2 - 1], Color3.fromRGB(205, 212, 226), 11, true, false, 2, 12)
+                        drawFaded(render.text, A, x + w - 9 - math.floor(textWidth(val, 11, 2) + 0.5), ry, val, accentCol, 11, true, false, 2, 12)
+                    end
+                end
+            end
+        end
+
         if cfg.peekBanner and type(render.indicator) == "function" then
             if AntiAim.serverExposed then
                 pcall(render.indicator, 255, 95, 95, 255, "HEAD EXPOSED")
@@ -6019,7 +6084,7 @@ do
         ["Def DT shift"] = "Деф. DT сдвиг", ["Def shift ticks"] = "Тиков сдвига",
         ["Def unchoke"] = "Сброс чока", ["Def teleport"] = "Телепорт",
         ["2D HUD & Overlays"] = "2D HUD и оверлеи", ["3D World & Chams"] = "3D Мир и Chams",
-        ["Watermark"] = "Ватермарк", ["Crosshair indicators"] = "Индикаторы у прицела",
+        ["Watermark"] = "Ватермарк", ["Keybind list"] = "Список кейбиндов", ["Crosshair indicators"] = "Индикаторы у прицела",
         ["AA Arrows"] = "Стрелки AA", ["Server Peek Warning"] = "Статус головы (Server Peek)",
         ["Hitmarker"] = "Хитмаркер", ["Hit/Miss logs"] = "Логи попаданий",
         ["Custom Gradient Scope"] = "Градиентный прицел (Scope)",
@@ -6646,6 +6711,7 @@ do
         local sR = regLoc(tVis.section(T("3D World & Chams"), "Right", 1.0), "3D World & Chams", "setTitle")
 
         W.vWm = regLoc(sL.toggle(T("Watermark"), Settings.visuals.watermark, function(v) Settings.visuals.watermark = v end))
+        W.vKb = regLoc(sL.toggle(T("Keybind list"), Settings.visuals.keybinds, function(v) Settings.visuals.keybinds = v end))
         W.vInd = regLoc(sL.toggle(T("Crosshair indicators"), Settings.visuals.indicators, function(v) Settings.visuals.indicators = v end))
         W.vArr = regLoc(sL.toggle(T("AA Arrows"), Settings.visuals.arrows, function(v) Settings.visuals.arrows = v end))
         W.vPeek = regLoc(sL.toggle(T("Server Peek Warning"), Settings.visuals.peekBanner, function(v) Settings.visuals.peekBanner = v end))
@@ -7001,7 +7067,7 @@ do
         W.dFl.set(d.flush, true); W.dTp.set(d.teleport, true)
 
         local v = Settings.visuals
-        W.vWm.set(v.watermark, true); W.vInd.set(v.indicators, true); W.vArr.set(v.arrows, true)
+        W.vWm.set(v.watermark, true); W.vKb.set(v.keybinds, true); W.vInd.set(v.indicators, true); W.vArr.set(v.arrows, true)
         W.vPeek.set(v.peekBanner, true); W.vHm.set(v.hitmarker, true); W.vLog.set(v.logs, true)
         W.vScope.set(v.customScope, true)
         W.vAspect.set(v.aspect, true)
