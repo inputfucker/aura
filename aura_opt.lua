@@ -3200,16 +3200,56 @@ do
     AiPeek.best = nil
     AiPeek.points = {}
     AiPeek.origin = nil
-    -- Set to true once driveTowards/driveStop are connected to the place's movement.
+    -- True while the local character has a Humanoid that AI peek can walk.
     AiPeek.canMove = false
 
-    -- Movement hookup: move the local character one step towards `pos` (eye-level Vector3).
-    -- Return true if the character was told to move. Not connected yet, so AI peek only
-    -- scans and shows the best point.
+    -- Movement: Humanoid:MoveTo walks the character to the peek point and back. The default
+    -- controls leave MoveTo alone while no movement key is pressed; pressing one cancels the peek.
+    local driving, lastGoal, lastGoalAt = false, nil, 0
+
+    local function getHumanoid()
+        local ch = localPlayer and safeGet(localPlayer, "Character")
+        local hum = ch and safeFindClass(ch, "Humanoid")
+        local root = ch and (safeFindChild(ch, "HumanoidRootPart") or safeGet(hum, "RootPart"))
+        if hum and (safeGet(hum, "Health") or 0) <= 0 then return nil, nil end
+        return hum, root
+    end
+
+    local function walkSpeed()
+        local hum = getHumanoid()
+        local ws = hum and safeGet(hum, "WalkSpeed")
+        return (finite(ws) and ws > 1) and ws or 16
+    end
+
+    -- Tell the character to walk towards `pos` (eye-level Vector3). True if it was told to move.
     local function driveTowards(pos)
+        local hum, root = getHumanoid()
+        local rp = root and safeGet(root, "Position")
+        if not hum or not rp then return false end
+        local goal = Vector3.new(pos.X, rp.Y, pos.Z)
+        local now = nowTime()
+        -- MoveTo keeps walking on its own; re-issue only for a new goal or every 0.5 s.
+        if driving and lastGoal and (lastGoal - goal).Magnitude < 0.05 and now - lastGoalAt < 0.5 then return true end
+        if not pcall(function() hum:MoveTo(goal) end) then return false end
+        driving, lastGoal, lastGoalAt = true, goal, now
+        return true
+    end
+
+    local function driveStop()
+        if not driving then return end
+        driving, lastGoal = false, nil
+        local hum, root = getHumanoid()
+        local rp = root and safeGet(root, "Position")
+        if hum and rp then pcall(function() hum:MoveTo(rp) end) end
+    end
+
+    local MOVE_KEYS = { "W", "A", "S", "D" }
+    local function playerMoving()
+        for i = 1, #MOVE_KEYS do
+            if keyHeld(MOVE_KEYS[i]) then return true end
+        end
         return false
     end
-    local function driveStop() end
 
     local PARTS_HEAD = { "head" }
     local PARTS_BODY = { "head", "chest", "pelvis" }
@@ -3302,7 +3342,8 @@ do
         return best, best and "ready" or "no damage"
     end
 
-    local function setState(s) AiPeek.state, stateAt = s, nowTime() end
+    local backDeadline = nil
+    local function setState(s) AiPeek.state, stateAt, backDeadline = s, nowTime(), nil end
 
     local function finish()
         driveStop()
@@ -3332,6 +3373,14 @@ do
             return
         end
         local now, tc = nowTime(), curTick()
+        AiPeek.canMove = getHumanoid() ~= nil
+
+        -- The player took over with movement keys: drop the peek where we are.
+        if AiPeek.state ~= "idle" and AiPeek.state ~= "scan" and playerMoving() then
+            finish()
+            if held then AiPeek.origin, scanTick = eye, -100; setState("scan") end
+            return
+        end
 
         if not held then
             if AiPeek.state == "idle" then return end
@@ -3363,7 +3412,7 @@ do
             if shotAt then
                 driveStop()
                 setState("hold")
-            elseif now - stateAt > 0.8 then
+            elseif now - stateAt > math.clamp(AiPeek.best.dist / walkSpeed() + 0.35, 0.4, 2) then
                 setState("back")
             elseif arrived(eye, AiPeek.best.pos) then
                 driveStop()
@@ -3376,7 +3425,11 @@ do
                 setState("back")
             end
         elseif st == "back" then
-            if arrived(eye, AiPeek.origin) or now - stateAt > 1.2 or not driveTowards(AiPeek.origin) then
+            if not backDeadline then
+                local backDist = Vector3.new(AiPeek.origin.X - eye.X, 0, AiPeek.origin.Z - eye.Z).Magnitude
+                backDeadline = now + math.clamp(backDist / walkSpeed() + 0.6, 0.6, 2.5)
+            end
+            if arrived(eye, AiPeek.origin) or now > backDeadline or not driveTowards(AiPeek.origin) then
                 driveStop()
                 if held then
                     AiPeek.best, scanTick = nil, -100
