@@ -267,6 +267,28 @@ getHeadOrEyePos = function(p)
     return v or nil
 end
 
+-- resolvePlayer(slot) scanned every player with an API call each time; the slot -> player
+-- map is now built once per tick, on the first lookup.
+local _resolvePlayerRaw = resolvePlayer
+local _slotTick, _slotMap = nil, {}
+resolvePlayer = function(target)
+    if type(target) ~= "number" then return _resolvePlayerRaw(target) end
+    if type(entity) ~= "table" or type(entity.get_players) ~= "function" then return nil end
+    local tc = tickNow()
+    if _slotTick ~= tc then
+        _slotTick = tc
+        table.clear(_slotMap)
+        local ok, list = pcall(entity.get_players, false)
+        if ok and type(list) == "table" and type(entity.get_player_slot) == "function" then
+            for i = 1, #list do
+                local okS, sl = pcall(entity.get_player_slot, list[i])
+                if okS and sl ~= nil and sl == sl and _slotMap[sl] == nil then _slotMap[sl] = list[i] end
+            end
+        end
+    end
+    return _slotMap[target]
+end
+
 local _aliveTick, _aliveCache = nil, setmetatable({}, { __mode = "k" })
 local function aliveCached(e)
     if e == nil or type(entity) ~= "table" or type(entity.is_alive) ~= "function" then return false, nil end
@@ -318,7 +340,11 @@ do
     end
 end
 
-local Perf = { tick = 0, paint = 0, res = 0, rage = 0, aa = 0, peek = 0 }
+local Perf = {
+    tick = 0, paint = 0, res = 0, rage = 0, aa = 0, peek = 0,
+    clear = 0, r3d = 0, fx = 0, chams = 0, hud = 0, draws3d = 0, budget3d = 220,
+    tickPeak = 0, paintPeak = 0, tickPeakCur = 0, paintPeakCur = 0, peakResetAt = 0,
+}
 
 local AA_STATES = {"Global", "Standing", "Moving", "Slow", "Crouching", "Crouch moving", "Air", "Air crouch"}
 local RES_MODES = {"Adaptive", "AI", "Anim + Wall", "Brute-force", "Native+"}
@@ -706,31 +732,38 @@ do
         end
         return nil
     end
+    -- Table-driven base64: the old bit-string version froze the game for a moment on every
+    -- cloud save/load (all configs are encoded or decoded at once).
+    local b64Enc, b64Dec = {}, {}
+    for i = 1, #b64chars do
+        b64Enc[i - 1] = b64chars:sub(i, i)
+        b64Dec[b64chars:byte(i)] = i - 1
+    end
     local function b64Encode(data)
-        return ((data:gsub(".", function(x)
-            local r, b = "", x:byte()
-            for i = 8, 1, -1 do r = r .. (b % 2^i - b % 2^(i - 1) > 0 and "1" or "0") end
-            return r
-        end) .. "0000"):gsub("%d%d%d?%d?%d?%d?", function(x)
-            if #x < 6 then return "" end
-            local c = 0
-            for i = 1, 6 do c = c + (x:sub(i, i) == "1" and 2^(6 - i) or 0) end
-            return b64chars:sub(c + 1, c + 1)
-        end) .. ({ "", "==", "=" })[#data % 3 + 1])
+        local out = {}
+        for i = 1, #data, 3 do
+            local a, b, c = data:byte(i, i + 2)
+            local v = a * 65536 + (b or 0) * 256 + (c or 0)
+            out[#out + 1] = b64Enc[math.floor(v / 262144) % 64] .. b64Enc[math.floor(v / 4096) % 64]
+                .. (b and b64Enc[math.floor(v / 64) % 64] or "=") .. (c and b64Enc[v % 64] or "=")
+        end
+        return table.concat(out)
     end
     local function b64Decode(data)
-        data = data:gsub("[^" .. b64chars .. "=]", "")
-        return (data:gsub(".", function(x)
-            if x == "=" then return "" end
-            local r, f = "", (b64chars:find(x, 1, true) - 1)
-            for i = 6, 1, -1 do r = r .. (f % 2^i - f % 2^(i - 1) > 0 and "1" or "0") end
-            return r
-        end):gsub("%d%d%d?%d?%d?%d?%d?%d?", function(x)
-            if #x ~= 8 then return "" end
-            local c = 0
-            for i = 1, 8 do c = c + (x:sub(i, i) == "1" and 2^(8 - i) or 0) end
-            return string.char(c)
-        end))
+        local out, acc, bits = {}, 0, 0
+        for i = 1, #data do
+            local v = b64Dec[data:byte(i)]
+            if v then
+                acc, bits = acc * 64 + v, bits + 6
+                if bits >= 8 then
+                    bits = bits - 8
+                    local p = 2 ^ bits
+                    out[#out + 1] = string.char(math.floor(acc / p))
+                    acc = acc % p
+                end
+            end
+        end
+        return table.concat(out)
     end
     local function cleanCfgName(name)
         if type(name) ~= "string" then return nil end
@@ -2369,10 +2402,19 @@ do
     local distOf = {}
     local function byDist(a, b) return (distOf[a] or math.huge) < (distOf[b] or math.huge) end
 
-    -- Alive enemies sorted nearest first, plus the ragebot target's head (or the nearest head).
-    local function closestEnemyHead()
+    -- The ragebot target's head (or the nearest head), plus, with needList, the alive enemies
+    -- sorted nearest first. Without needList the enemy scan is skipped when there is a target.
+    local function closestEnemyHead(needList)
+        local enemies = {}
+        local tgtHead = nil
+        local cur = getRageTargetCached()
+        if cur then
+            local p = type(cur) == "table" and (cur.player or resolvePlayer(cur.slot)) or resolvePlayer(cur)
+            tgtHead = p and getHeadOrEyePos(p) or nil
+            if tgtHead and not needList then return tgtHead, enemies end
+        end
         local myEye = getEyePos()
-        local bestPos, bestD2, enemies = nil, math.huge, {}
+        local bestPos, bestD2 = nil, math.huge
         table.clear(distOf)
         local list = getEnemiesCached()
         if list then
@@ -2380,7 +2422,7 @@ do
                 local e = list[i]
                 local okA, al = aliveCached(e)
                 if okA and al then
-                    enemies[#enemies + 1] = e
+                    if needList then enemies[#enemies + 1] = e end
                     local pos = myEye and getHeadOrEyePos(e)
                     if pos then
                         local d2 = (pos.X - myEye.X)^2 + (pos.Z - myEye.Z)^2
@@ -2391,13 +2433,7 @@ do
             end
         end
         if #enemies > 1 then table.sort(enemies, byDist) end
-        local cur = getRageTargetCached()
-        if cur then
-            local p = type(cur) == "table" and (cur.player or resolvePlayer(cur.slot)) or resolvePlayer(cur)
-            local hp = p and getHeadOrEyePos(p)
-            if hp then return hp, enemies end
-        end
-        return bestPos, enemies
+        return tgtHead or bestPos, enemies
     end
 
     -- Traces are only needed for freestanding, the Auto Peek trigger or the head-status visuals.
@@ -2415,8 +2451,12 @@ do
         return false
     end
 
-    local function evalServerPeekAndFreestand(enemyPos, enemies, tick)
-        if freeCache.tick >= 0 and tick >= freeCache.tick and tick - freeCache.tick < (perfOn() and 6 or 3) then
+    local function freeCacheFresh(tick, maxAge)
+        return freeCache.tick >= 0 and tick >= freeCache.tick and tick - freeCache.tick < maxAge
+    end
+
+    local function evalServerPeekAndFreestand(enemyPos, enemies, tick, maxAge)
+        if freeCacheFresh(tick, maxAge) then
             return freeCache.side, freeCache.exposed
         end
         freeCache.tick = tick
@@ -2602,20 +2642,27 @@ do
         local tc = curTick()
         if tc ~= lastTick then pcall(trackDamage, tc) end
         local wantTraces = needTraces(cfg)
-        if not cfg.enabled and not wantTraces then
-            AntiAim.serverExposed = false
-            if AntiAim.owned then AntiAim.release() end
-            return
-        end
-        local enPos, enemiesList = closestEnemyHead()
-        local fSide, exposed = nil, false
-        if wantTraces then fSide, exposed = evalServerPeekAndFreestand(enPos, enemiesList, tc) end
-        AntiAim.serverExposed = exposed
-
         if not cfg.enabled then
             if AntiAim.owned then AntiAim.release() end
+            if not wantTraces then
+                AntiAim.serverExposed = false
+                return
+            end
+            -- AA is off: the traces only feed the head-status banner and 3D visuals, so they are
+            -- refreshed less often and the enemy scan runs only when they are refreshed.
+            local age = perfOn() and 12 or 6
+            if not freeCacheFresh(tc, age) then
+                local enPosOff, enemiesOff = closestEnemyHead(true)
+                evalServerPeekAndFreestand(enPosOff, enemiesOff, tc, age)
+            end
+            AntiAim.serverExposed = freeCache.exposed
             return
         end
+        local traceAge = perfOn() and 6 or 3
+        local enPos, enemiesList = closestEnemyHead(wantTraces and not freeCacheFresh(tc, traceAge))
+        local fSide, exposed = nil, false
+        if wantTraces then fSide, exposed = evalServerPeekAndFreestand(enPos, enemiesList, tc, traceAge) end
+        AntiAim.serverExposed = exposed
 
         if localPlayer and type(entity) == "table" and type(entity.is_alive) == "function" then
             local okAl, al = aliveCached(localPlayer)
@@ -3170,12 +3217,20 @@ do
     local nextShotSweep = 0
 
     local chamsSig = setmetatable({}, { __mode = "k" })
+    local chamsAt = setmetatable({}, { __mode = "k" })
     local chamsGlobalSig = nil
+    local chamsEnabledSent = false
     local chamsReassertAt = 0
     local CHAMS_REASSERT = 6
+    -- Unchanged chams are still re-applied every CHAMS_REASSERT seconds, but at most one player
+    -- per sync: re-applying everyone in the same frame caused a hitch every 6 seconds.
+    local chamsNow, chamsReassertLeft = 0, 0
     local function applyChams(p, sig, vis, occ)
-        if chamsSig[p] == sig then return end
-        if pcall(chams.apply_to_player, p, vis, occ) then chamsSig[p] = sig end
+        if chamsSig[p] == sig then
+            if chamsReassertLeft <= 0 or chamsNow - (chamsAt[p] or 0) < CHAMS_REASSERT then return end
+            chamsReassertLeft = chamsReassertLeft - 1
+        end
+        if pcall(chams.apply_to_player, p, vis, occ) then chamsSig[p], chamsAt[p] = sig, chamsNow end
     end
 
     function Visuals.setAccent(c) accentCol = c or ACCENTS.Aura end
@@ -3435,10 +3490,11 @@ do
     local function syncChams(t)
         if type(chams) ~= "table" then return end
         local cfg = Settings.visuals
+        chamsNow, chamsReassertLeft = t, 1
+        local reassertGlobal = false
         if t >= chamsReassertAt then
             chamsReassertAt = t + CHAMS_REASSERT
-            for k in pairs(chamsSig) do chamsSig[k] = nil end
-            chamsGlobalSig = nil
+            reassertGlobal = true
         end
         for p, exp in pairs(hitFlash) do
             if t >= exp then
@@ -3454,12 +3510,15 @@ do
                 if type(chams.set_enabled) == "function" then pcall(chams.set_enabled, false) end
                 hadEnemiesChams, hadLocalChams = false, false
                 for k in pairs(chamsSig) do chamsSig[k] = nil end
-                chamsGlobalSig = nil
+                chamsGlobalSig, chamsEnabledSent = nil, false
             end
             return
         end
 
-        if chamsGlobalSig == nil and type(chams.set_enabled) == "function" then pcall(chams.set_enabled, true) end
+        if (not chamsEnabledSent or reassertGlobal) and type(chams.set_enabled) == "function" then
+            pcall(chams.set_enabled, true)
+            chamsEnabledSent = true
+        end
 
         if cfg.chams then
             hadEnemiesChams = true
@@ -3473,9 +3532,11 @@ do
 
             local baseSig = table.concat({ tostring(visCol), tostring(matOrPal), visTr, tostring(occCol),
                 tostring(cfg.chamsOccMat), occTr, tostring(cfg.chamsHealth), tostring(cfg.chamsMat) }, "|")
-            if chamsGlobalSig ~= baseSig then
+            if chamsGlobalSig ~= baseSig or reassertGlobal then
+                if chamsGlobalSig ~= baseSig then
+                    for k in pairs(chamsSig) do chamsSig[k] = nil end
+                end
                 chamsGlobalSig = baseSig
-                for k in pairs(chamsSig) do chamsSig[k] = nil end
                 if not cfg.chamsHealth then
                     pcall(chams.override_visible, visCol, matOrPal, visTr)
                 else
@@ -3543,7 +3604,7 @@ do
         end
     end
 
-    local function isScopedNow()
+    local function isScopedRaw()
         if type(weapon) == "table" and type(weapon.is_scoped) == "function" then
             local ok, sc = pcall(weapon.is_scoped)
             if ok and sc == true then return true end
@@ -3553,6 +3614,12 @@ do
             if okW and type(w) == "table" and w.is_scoped == true then return true end
         end
         return false
+    end
+    local scopedTick, scopedVal = nil, false
+    local function isScopedNow()
+        local tc = tickNow()
+        if scopedTick ~= tc then scopedTick, scopedVal = tc, isScopedRaw() end
+        return scopedVal
     end
 
     local function resolveParticleCol(mode, phase, idx, t, isCrit)
@@ -4202,12 +4269,18 @@ do
         if frameDt > 0.0005 and frameDt < 0.5 then fpsAvg = fpsAvg * 0.9 + (1 / frameDt) * 0.1 end
         Visuals.fps = fpsAvg
         updateAutoPerf(t)
-        r3dLeft = perfOn() and 70 or 220
+        local r3dBudget = perfOn() and 70 or 220
+        r3dLeft = r3dBudget
 
+        -- c0..c5 split the frame for the profiler in Misc (Clear / 3D / FX / Chams; HUD is timed by the caller).
+        local c0 = os.clock()
         if type(render) == "table" and type(render.clear) == "function" then pcall(render.clear) end
         if Settings.misc.clear3d and render3d and type(render3d.clear) == "function" then pcall(render3d.clear) end
+        local c1 = os.clock()
         safeRun("Viewmodel Chams", Visuals.syncViewmodelChams, cfg, t)
         safeRun("China Hat", renderChinaHat, cfg)
+        local c2 = os.clock()
+        local cosmeticsTime = 0
 
         if type(render3d) == "table" then
             if type(render3d.line) == "function" then
@@ -4310,13 +4383,16 @@ do
                 end
             end
             -- Cosmetics last: they only get what is left of the 3D budget.
+            local c3 = os.clock()
             renderKillFx(cfg, t)
             renderHitParticles(t, frameDt)
             renderTrail(cfg, t)
             renderBackWings(cfg, t)
             renderJetpack(cfg, t, frameDt)
             renderLocalParticles(cfg, t, frameDt)
+            cosmeticsTime = os.clock() - c3
         end
+        local c4 = os.clock()
 
         local defNow = (AntiAim.lastDef == true) or (AntiAim.lastAirFreeze == true)
         if defNow ~= lastDefState then
@@ -4327,6 +4403,14 @@ do
             nextChamsSync = t + (perfOn() and 0.5 or 0.2)
             syncChams(t)
         end
+        local c5 = os.clock()
+        Perf.clear = Perf.clear * 0.95 + (c1 - c0) * 50
+        Perf.fx = Perf.fx * 0.95 + ((c2 - c1) + cosmeticsTime) * 50
+        Perf.r3d = Perf.r3d * 0.95 + ((c4 - c2) - cosmeticsTime) * 50
+        Perf.chams = Perf.chams * 0.95 + (c5 - c4) * 50
+        Perf.draws3d = Perf.draws3d * 0.9 + (r3dBudget - math.max(r3dLeft, 0)) * 0.1
+        Perf.budget3d = r3dBudget
+        Visuals.hudAt = c5
 
         if type(render) ~= "table" or type(render.text) ~= "function" then return end
         local sw, sh = screenDims()
@@ -4562,6 +4646,7 @@ do
         traces, rings, hitFlash, logs = {}, {}, {}, {}
         localPartPool, hitParticles = {}, {}
         hadEnemiesChams, hadLocalChams, lastDefState = false, false, false
+        chamsGlobalSig, chamsEnabledSent = nil, false
         if type(chams) == "table" and type(chams.clear_overrides) == "function" then
             pcall(chams.set_enabled, false)
             pcall(chams.clear_overrides)
@@ -6442,6 +6527,10 @@ do
         W.mAutoPerf = regLoc(sR.toggle(T("Auto performance mode"), Settings.misc.autoPerf, function(v) Settings.misc.autoPerf = v end))
         W.mClear3d = regLoc(sR.toggle(T("Clear 3D every frame"), Settings.misc.clear3d, function(v) Settings.misc.clear3d = v end))
         W.mPerf = sR.label("")
+        W.mPerf2 = sR.label("")
+        W.mPerf3 = sR.label("")
+        W.mPerf4 = sR.label("")
+        W.mPerf5 = sR.label("")
 
         regLoc(sR.dropdown(T("Language"), {"Русский", "English"}, isRu() and "Русский" or "English", function(v)
             ConfigMgr.prefs.lang = (v == "Русский") and "ru" or "en"
@@ -6717,6 +6806,8 @@ do
         Perf.aa = Perf.aa * 0.95 + (t3 - t2) * 50
         Perf.peek = Perf.peek * 0.95 + (t4 - t3) * 50
         Perf.tick = Perf.tick * 0.95 + (t4 - t0) * 50
+        local tickMs = (t4 - t0) * 1000
+        if tickMs > Perf.tickPeakCur then Perf.tickPeakCur = tickMs end
     end)
 
     client.set_event_callback("aim_fire", function(e)
@@ -6776,11 +6867,20 @@ do
         if not alive then return end
         beginFrame()
         local t0 = os.clock()
+        Visuals.hudAt = nil
         safeRun("Visuals", Visuals.paint)
+        if Visuals.hudAt then Perf.hud = Perf.hud * 0.95 + (os.clock() - Visuals.hudAt) * 50 end
         safeRun("AiPeek draw", AiPeek.draw)
-        Perf.paint = Perf.paint * 0.95 + (os.clock() - t0) * 50
+        local paintMs = (os.clock() - t0) * 1000
+        Perf.paint = Perf.paint * 0.95 + paintMs * 0.05
+        if paintMs > Perf.paintPeakCur then Perf.paintPeakCur = paintMs end
         endFrame()
         local t = nowTime()
+        if t >= Perf.peakResetAt then
+            Perf.peakResetAt = t + 2
+            Perf.tickPeak, Perf.paintPeak = Perf.tickPeakCur, Perf.paintPeakCur
+            Perf.tickPeakCur, Perf.paintPeakCur = 0, 0
+        end
         if t < nextHudInfoAt then return end
         nextHudInfoAt = t + 0.25
         if ui.open then
@@ -6799,8 +6899,13 @@ do
             else
                 W.pkStatus.set("")
             end
-            W.mPerf.set(string.format("FPS %d%s · Res %.2f · Rage %.2f · AA %.2f · Peek %.2f · Vis %.2f ms",
-                roundInt(Visuals.fps or 0), autoPerf and " (auto)" or "", Perf.res, Perf.rage, Perf.aa, Perf.peek, Perf.paint))
+            W.mPerf.set(string.format("FPS %d%s · tick %.2f · paint %.2f ms",
+                roundInt(Visuals.fps or 0), autoPerf and " (auto)" or "", Perf.tick, Perf.paint))
+            W.mPerf2.set(string.format("Peak 2s: tick %.1f · paint %.1f ms", Perf.tickPeak, Perf.paintPeak))
+            W.mPerf3.set(string.format("Res %.2f · Rage %.2f · AA %.2f · Peek %.2f", Perf.res, Perf.rage, Perf.aa, Perf.peek))
+            W.mPerf4.set(string.format("3D %.2f (%d/%d) · FX %.2f · HUD %.2f",
+                Perf.r3d, roundInt(Perf.draws3d), Perf.budget3d, Perf.fx, Perf.hud))
+            W.mPerf5.set(string.format("Clear %.2f · Chams %.2f ms", Perf.clear, Perf.chams))
             local benchLines = Resolver.benchLines()
             for i = 1, #W.rBench do W.rBench[i].set(benchLines[i] or "") end
             W.cStatus.set(displayMessage(ConfigMgr.status))
